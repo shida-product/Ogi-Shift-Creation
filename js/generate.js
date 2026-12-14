@@ -14,6 +14,7 @@ import {
   isMonthInWindow,
   compareYearMonth,
 } from './month-window.js';
+import { isStoreClosed, getStoreClosure } from './store-closures.js';
 
 // ============================================================
 // 定数
@@ -1154,7 +1155,8 @@ function runAllChecks(assignments, yearMonth) {
       const d1 = new Date(restDateList[i] + 'T00:00:00');
       const d2 = new Date(restDateList[i + 1] + 'T00:00:00');
       if ((d2 - d1) / 86400000 === 1) {
-        if (d1.getDay() !== 0 && d2.getDay() !== 0) nonSundayPairs++;
+        const isEbisuOffDay = (dt, ds) => dt.getDay() === 0 || isStoreClosed(STORES.EBISU, ds);
+        if (!isEbisuOffDay(d1, restDateList[i]) && !isEbisuOffDay(d2, restDateList[i + 1])) nonSundayPairs++;
         i++;
       }
     }
@@ -1642,7 +1644,9 @@ function generateShifts(yearMonth, manualOverrides, manualSet, randomize = false
   // ============ メインループ ============
   for (const { dateStr, dow } of dates) {
     const isSunday = dow === 0;
-    const isEbisuClosed = isSunday; // 恵比寿は日曜定休
+    // 恵比寿は日曜定休＋店舗休業日（年末年始など）。渋谷は店舗休業日のみ。
+    const isEbisuClosed = isSunday || isStoreClosed(STORES.EBISU, dateStr);
+    const isShibuyaClosed = isStoreClosed(STORES.SHIBUYA, dateStr);
 
     // 手動オーバーライドがある場合はそれを使う
     for (const manual of manualOverrides) {
@@ -1662,7 +1666,10 @@ function generateShifts(yearMonth, manualOverrides, manualSet, randomize = false
       addAssignment(staff.id, dateStr, '平日', fixedWorkPattern(staff, store));
       if (staff.role === 'office') fixedOfficeStores.add(store);
       if (store === STORES.EBISU && isEbisuClosed) {
-        warnings.push(`${dateStr}: 恵比寿は日曜定休だが ${staff.name} に勤務確定あり`);
+        warnings.push(`${dateStr}: 恵比寿は${isSunday ? '日曜定休' : '休業日'}だが ${staff.name} に勤務確定あり`);
+      }
+      if (store === STORES.SHIBUYA && isShibuyaClosed) {
+        warnings.push(`${dateStr}: 渋谷は休業日だが ${staff.name} に勤務確定あり`);
       }
     }
 
@@ -1687,7 +1694,7 @@ function generateShifts(yearMonth, manualOverrides, manualSet, randomize = false
     // ※◯開発の自動切替は運用都合で停止中。手動編集での◯開発は可。
     if (shinoda && !isLocked(shinoda.id, dateStr)) {
       const isRest = employeeRestDays[shinoda.id]?.has(dateStr);
-      if (isRest) {
+      if (isRest || isShibuyaClosed) {
         addAssignment(shinoda.id, dateStr, '所定休日', '');
       } else {
         addAssignment(shinoda.id, dateStr, '平日', PATTERNS.EMPLOYEE_SHIBUYA);
@@ -1818,7 +1825,7 @@ function generateShifts(yearMonth, manualOverrides, manualSet, randomize = false
     }
 
     // 渋谷に事務1名配置（同じ優先順位ロジック）
-    if (!fixedOfficeStores.has(STORES.SHIBUYA)) {
+    if (!isShibuyaClosed && !fixedOfficeStores.has(STORES.SHIBUYA)) {
       if (!tryAssignOffice(shibuyaTeam, dateStr, PATTERNS.PART_SHIBUYA, false, 'full')) {
         if (!tryAssignOffice(shibuyaTeam, dateStr, PATTERNS.PART_SHIBUYA, true, 'full')) {
           if (!tryAssignOffice(shibuyaTeam, dateStr, PATTERNS.PART_SHIBUYA, true, 'half')) {
@@ -1861,9 +1868,9 @@ function generateShifts(yearMonth, manualOverrides, manualSet, randomize = false
       const counts = _dayRoleCounts(result, state.staffList, dateStr);
       let tokunagaPattern = '';
       const ebisuNeedsPharm = !isEbisuClosed && counts.ebisuPharm < 1;
-      const shibuyaNeedsPharm = counts.shibuyaPharm < 1;
+      const shibuyaNeedsPharm = !isShibuyaClosed && counts.shibuyaPharm < 1;
       const ebisuNeedsPharm2 = !isEbisuClosed && counts.ebisuPharm >= 1 && counts.ebisuOffice === 0;
-      const shibuyaNeedsPharm2 = counts.shibuyaPharm >= 1 && counts.shibuyaOffice === 0;
+      const shibuyaNeedsPharm2 = !isShibuyaClosed && counts.shibuyaPharm >= 1 && counts.shibuyaOffice === 0;
 
       if (ebisuNeedsPharm) tokunagaPattern = PATTERNS.PART_EBISU;
       else if (shibuyaNeedsPharm) tokunagaPattern = PATTERNS.PART_SHIBUYA;
@@ -1909,8 +1916,10 @@ function generateShifts(yearMonth, manualOverrides, manualSet, randomize = false
         if (ebisuPharm < 1) warnings.push(`${dateStr}: 恵比寿 薬剤師不足`);
         if (ebisuOffice < 1) warnings.push(`${dateStr}: 恵比寿 事務不足`);
       }
-      if (shibuyaPharm < 1) warnings.push(`${dateStr}: 渋谷 薬剤師不足`);
-      if (shibuyaOffice < 1) warnings.push(`${dateStr}: 渋谷 事務不足`);
+      if (!isShibuyaClosed) {
+        if (shibuyaPharm < 1) warnings.push(`${dateStr}: 渋谷 薬剤師不足`);
+        if (shibuyaOffice < 1) warnings.push(`${dateStr}: 渋谷 事務不足`);
+      }
     }
   }
 
@@ -1945,6 +1954,16 @@ function computeRestDays(employee, dates, daysOff, requestMap, avoidDates = new 
   if (isEbisuEmployee) {
     for (const { dateStr, dow } of dates) {
       if (dow === 0 && !restDays.has(dateStr) && !fixedWorkDates.has(dateStr)) {
+        restDays.add(dateStr);
+      }
+    }
+  }
+
+  // 2b. 所属店舗の休業日（年末年始など）も公休にする（日曜定休と同じく公休数に算入）
+  const homeStore = isEbisuEmployee ? STORES.EBISU : (isShibuyaEmployee ? STORES.SHIBUYA : null);
+  if (homeStore) {
+    for (const { dateStr } of dates) {
+      if (isStoreClosed(homeStore, dateStr) && !restDays.has(dateStr) && !fixedWorkDates.has(dateStr)) {
         restDays.add(dateStr);
       }
     }
@@ -2507,16 +2526,23 @@ function renderGanttFooter(daysInMonth, sortedStaff) {
       else if (isHalfShibuya) { if (isPharm) sp += 0.5; else so += 0.5; }
     });
 
-    // 恵比寿は日曜定休 → 休表記。渋谷は日曜も営業するため常に充足を表示する。
-    if (isSunday) {
-      ebisuRow += '<td style="background:var(--color-surface-2);font-size:0.75rem;color:var(--color-text-muted);">休</td>';
+    // 恵比寿は日曜定休・休業日 → 休表記。渋谷は休業日のみ休表記（日曜は営業）。
+    const closedCell = (title) => `<td style="background:var(--color-surface-2);font-size:0.75rem;color:var(--color-text-muted);"${title ? ` title="${escapeHtml(title)}"` : ''}>休</td>`;
+    const ebisuClosure = getStoreClosure(STORES.EBISU, dateStr);
+    const shibuyaClosure = getStoreClosure(STORES.SHIBUYA, dateStr);
+    if (isSunday || ebisuClosure) {
+      ebisuRow += closedCell(ebisuClosure?.label);
     } else {
       const eCellClass = getStatusClass(ep, eo);
       ebisuRow += `<td class="${eCellClass.trim()}">${getSpan(ep, '薬')}<br>${getSpan(eo, '事')}</td>`;
     }
 
-    const sCellClass = getStatusClass(sp, so);
-    shibuyaRow += `<td class="${sCellClass.trim()}">${getSpan(sp, '薬')}<br>${getSpan(so, '事')}</td>`;
+    if (shibuyaClosure) {
+      shibuyaRow += closedCell(shibuyaClosure.label);
+    } else {
+      const sCellClass = getStatusClass(sp, so);
+      shibuyaRow += `<td class="${sCellClass.trim()}">${getSpan(sp, '薬')}<br>${getSpan(so, '事')}</td>`;
+    }
   }
 
   const eSummary = '<td class="gantt-summary-col"></td>';
